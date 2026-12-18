@@ -32,8 +32,8 @@ const reply = (event, status, body) => ({ statusCode: status, headers: cors(even
 
 // Read the product block from the live product page.
 async function loadProduct(page) {
-  // only pages on our own site, e.g. "/spaghetti.html" or "/things/spaghetti.html"
-  if (typeof page !== 'string' || !/^\/[A-Za-z0-9_\-\/]+\.html$/.test(page) || page.includes('..')) throw new Error('Unknown product page');
+  // only pages on our own site, with or without ".html": "/spaghetti", "/spaghetti.html", "/things/spaghetti/"
+  if (typeof page !== 'string' || !/^\/[A-Za-z0-9_\-\/.]*$/.test(page) || page.includes('..') || page.includes('//')) throw new Error('Unknown product page');
   const url = SITE + page;
   const res = await fetch(url, { headers: { 'Cache-Control': 'no-cache' } });
   if (!res.ok) throw new Error('Product page not found');
