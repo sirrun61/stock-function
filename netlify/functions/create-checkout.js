@@ -1,83 +1,130 @@
 // netlify/functions/create-checkout.js
-// Creates a Stripe Checkout page with the quantity and shipping zone chosen on the product page.
-// Prices live HERE (not in the page), so nobody can change them in their browser.
+// Builds a Stripe checkout for ANY product page. It reads the product block
+// (<script type="application/json" id="aot-product">) from the LIVE page on agencyofthings.net,
+// so the page's HTML is the only place a product's name, price and shipping are set.
+// Nothing in here needs changing when you add a product.
 //
-// Needs: npm install stripe   and the env var STRIPE_SECRET_KEY set in Netlify.
+// Needs the env var STRIPE_SECRET_KEY in Netlify (already set).
 
 const Stripe = require('stripe');
 const stripe = Stripe(process.env.STRIPE_SECRET_KEY);
 
-// ---- PRODUCTS: one entry per Thing you sell. Amounts are in cents. ----
-const PRODUCTS = {
-  swearbook: {
-    name: 'My First F*%&£! Swear Words',
-    currency: 'aud',
-    unitAmount: 2000,            // A$20.00
-    maxPerOrder: 10,
-    image: 'https://agencyofthings.net/swearbook/Childrens_Book_05.jpg',
-  },
-};
-
-// ---- SHIPPING ZONES: must match the zone ids in the page's PRODUCT config. ----
-const ROW = ['US','CA','GB','IE','DE','FR','NL','BE','DK','SE','NO','FI','ES','IT','PT','AT','CH','PL','CZ','JP','SG','HK','KR','AE','ZA','MX','BR'];
-const ZONES = {
-  au:  { label: 'Australia',     amount: 0,    countries: ['AU'], days: [2, 7] },
-  nz:  { label: 'New Zealand',   amount: 1000, countries: ['NZ'], days: [5, 10] },
-  row: { label: 'Rest of world', amount: 1800, countries: ROW,    days: [7, 20] },
-};
-
 const SITE = 'https://agencyofthings.net';
-const CORS = {
-  'Access-Control-Allow-Origin': SITE,
-  'Access-Control-Allow-Headers': 'Content-Type',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+const ALLOWED_ORIGINS = ['https://agencyofthings.net', 'https://www.agencyofthings.net'];
+
+// Countries for the standard zone ids. A zone in the page can override these with "countries": [...]
+const ZONE_COUNTRIES = {
+  au: ['AU'],
+  nz: ['NZ'],
+  row: ['US','CA','GB','IE','DE','FR','NL','BE','DK','SE','NO','FI','ES','IT','PT','AT','CH','PL','CZ','JP','SG','HK','KR','AE','ZA','MX','BR'],
 };
+
+const cors = (event) => {
+  const origin = event.headers.origin || event.headers.Origin || '';
+  return {
+    'Access-Control-Allow-Origin': ALLOWED_ORIGINS.includes(origin) ? origin : SITE,
+    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Vary': 'Origin',
+  };
+};
+const reply = (event, status, body) => ({ statusCode: status, headers: cors(event), body: JSON.stringify(body) });
+
+// Read the product block from the live product page.
+async function loadProduct(page) {
+  // only pages on our own site, e.g. "/spaghetti.html" or "/things/spaghetti.html"
+  if (typeof page !== 'string' || !/^\/[A-Za-z0-9_\-\/]+\.html$/.test(page) || page.includes('..')) throw new Error('Unknown product page');
+  const url = SITE + page;
+  const res = await fetch(url, { headers: { 'Cache-Control': 'no-cache' } });
+  if (!res.ok) throw new Error('Product page not found');
+  const html = await res.text();
+  const m = html.match(/<script[^>]*id=["']aot-product["'][^>]*>([\s\S]*?)<\/script>/i);
+  if (!m) throw new Error('No product block on that page');
+  const p = JSON.parse(m[1]);
+  p.pageUrl = url;
+  return p;
+}
+
+// Keep exactly one Stripe product per Thing, so Stripe's reports group sales properly.
+async function ensureStripeProduct(p) {
+  const id = p.stripeProductId || ('aot_' + p.id);
+  const image = p.image ? new URL(p.image, p.pageUrl).href : undefined;
+  let prod;
+  try {
+    prod = await stripe.products.retrieve(id);
+  } catch (e) {
+    if (e.statusCode !== 404) throw e;
+    // first sale of a new product: create it, with its starting stock
+    prod = await stripe.products.create({
+      id, name: p.name, images: image ? [image] : [],
+      metadata: { aot_id: p.id, ...(Number.isFinite(+p.startingStock) ? { stock_count: String(+p.startingStock) } : {}) },
+    });
+  }
+  // keep the name and photo in step with the page
+  if (prod.name !== p.name || (image && !(prod.images || []).includes(image))) {
+    prod = await stripe.products.update(id, { name: p.name, ...(image ? { images: [image] } : {}) });
+  }
+  return prod;
+}
 
 exports.handler = async (event) => {
-  if (event.httpMethod === 'OPTIONS') return { statusCode: 204, headers: CORS };
-  if (event.httpMethod !== 'POST') return { statusCode: 405, headers: CORS, body: 'Method not allowed' };
+  if (event.httpMethod === 'OPTIONS') return { statusCode: 204, headers: cors(event) };
+  if (event.httpMethod !== 'POST') return reply(event, 405, { error: 'Method not allowed' });
 
   try {
-    const { product = 'swearbook', quantity, zone } = JSON.parse(event.body || '{}');
-    const p = PRODUCTS[product];
-    const z = ZONES[zone];
+    const { page, product, quantity, zone } = JSON.parse(event.body || '{}');
+    const p = await loadProduct(page);
+    if (product && product !== p.id) return reply(event, 400, { error: 'This product has changed. Go back and try again.' });
+
+    const z = (p.zones || []).find(x => x.id === zone);
     const qty = Math.floor(Number(quantity));
-    if (!p || !z || !(qty >= 1 && qty <= p.maxPerOrder)) {
-      return { statusCode: 400, headers: CORS, body: JSON.stringify({ error: 'Bad order' }) };
+    const maxQty = Number(p.maxPerOrder) || 10;
+    const unit = Math.round(Number(p.unitPrice) * 100);
+    const ship = z ? Math.round(Number(z.shipping) * 100) : NaN;
+    const countries = z && (z.countries || ZONE_COUNTRIES[z.id]);
+    if (!z || !countries || !(qty >= 1 && qty <= maxQty) || !(unit > 0) || !(ship >= 0)) {
+      return reply(event, 400, { error: 'Something in this order isn’t right. Go back and try again.' });
     }
+
+    const prod = await ensureStripeProduct(p);
+    const stock = prod.metadata && prod.metadata.stock_count !== undefined ? parseInt(prod.metadata.stock_count, 10) : null;
+    if (stock !== null && !isNaN(stock) && qty > stock) {
+      return reply(event, 409, { error: stock <= 0 ? 'Sorry, this one just sold out.' : `Only ${stock} left. Go back and pick fewer.` });
+    }
+
+    const currency = (p.currency || 'AUD').toLowerCase();
+    const days = String(z.days || '').match(/\d+/g);
+    const tags = { aot_id: p.id, zone: z.id, quantity: String(qty), page };
 
     const session = await stripe.checkout.sessions.create({
       mode: 'payment',
-      // Elements: the product page builds its own two-column checkout from Stripe's secure fields.
-      ui_mode: 'elements',
-      return_url: `${SITE}/checkout.html?paid=1`,  // only used when a payment needs a bank redirect
+      ui_mode: 'elements', // the checkout page builds the form from Stripe's secure fields
       line_items: [{
         quantity: qty,
-        price_data: {
-          currency: p.currency,
-          unit_amount: p.unitAmount,
-          product_data: { name: p.name, images: [p.image] },
-        },
+        price_data: { currency, unit_amount: unit, product: prod.id },
       }],
-      // Shipping is shown and charged on the Stripe page, and the address is locked to the chosen zone.
-      shipping_address_collection: { allowed_countries: z.countries },
+      shipping_address_collection: { allowed_countries: countries },
       shipping_options: [{
         shipping_rate_data: {
           type: 'fixed_amount',
-          display_name: z.amount === 0 ? `Free shipping to ${z.label}` : `Shipping to ${z.label}`,
-          fixed_amount: { amount: z.amount, currency: p.currency },
-          delivery_estimate: {
-            minimum: { unit: 'business_day', value: z.days[0] },
-            maximum: { unit: 'business_day', value: z.days[1] },
-          },
+          display_name: ship === 0 ? `Free shipping to ${z.label}` : `Shipping to ${z.label}`,
+          fixed_amount: { amount: ship, currency },
+          ...(days && days.length ? { delivery_estimate: {
+            minimum: { unit: 'business_day', value: +days[0] },
+            maximum: { unit: 'business_day', value: +(days[1] || days[0]) },
+          } } : {}),
         },
       }],
-      metadata: { product, zone, quantity: String(qty) },
+      metadata: tags,
+      payment_intent_data: { metadata: tags, description: `${qty} × ${p.name} → ${z.label}` },
+      return_url: `${SITE}/checkout.html?paid=1`, // only used when a bank needs to confirm a payment
     });
 
-    return { statusCode: 200, headers: CORS, body: JSON.stringify({ clientSecret: session.client_secret }) };
+    return reply(event, 200, { clientSecret: session.client_secret });
   } catch (err) {
     console.error(err);
-    return { statusCode: 500, headers: CORS, body: JSON.stringify({ error: 'Checkout failed' }) };
+    if (/Unknown product page|Product page not found|No product block/.test(err.message)) return reply(event, 400, { error: 'This product can’t be found. Go back and try again.' });
+    if (err instanceof SyntaxError) return reply(event, 500, { error: 'This product’s settings have a typo.' });
+    return reply(event, 500, { error: 'Checkout failed' });
   }
 };
