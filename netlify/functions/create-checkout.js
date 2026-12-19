@@ -16,7 +16,7 @@ const ALLOWED_ORIGINS = ['https://agencyofthings.net', 'https://www.agencyofthin
 const ZONE_COUNTRIES = {
   au: ['AU'],
   nz: ['NZ'],
-  row: ['US','CA','GB','IE','DE','FR','NL','BE','DK','SE','NO','FI','ES','IT','PT','AT','CH','PL','CZ','JP','SG','HK','KR','AE','ZA','MX','BR'],
+  row: ['NZ','US','CA','GB','IE','DE','FR','NL','BE','DK','SE','NO','FI','ES','IT','PT','AT','CH','PL','CZ','JP','SG','HK','KR','AE','ZA','MX','BR'],
 };
 
 const cors = (event) => {
@@ -80,7 +80,8 @@ exports.handler = async (event) => {
     const qty = Math.floor(Number(quantity));
     const maxQty = Number(p.maxPerOrder) || 10;
     const unit = Math.round(Number(p.unitPrice) * 100);
-    const ship = z ? Math.round(Number(z.shipping) * 100) : NaN;
+    // shipping: first item at the zone price, each extra item adds extraPerItem
+    const ship = z ? Math.round((Number(z.shipping) + Math.max(0, qty - 1) * (Number(z.extraPerItem) || 0)) * 100) : NaN;
     const countries = z && (z.countries || ZONE_COUNTRIES[z.id]);
     if (!z || !countries || !(qty >= 1 && qty <= maxQty) || !(unit > 0) || !(ship >= 0)) {
       return reply(event, 400, { error: 'Something in this order isn’t right. Go back and try again.' });
