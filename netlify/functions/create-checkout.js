@@ -34,13 +34,13 @@ const reply = (event, status, body) => ({ statusCode: status, headers: cors(even
 // Read the product block from the live product page.
 async function loadProduct(page) {
   // only pages on our own site, with or without ".html": "/spaghetti", "/spaghetti.html", "/things/spaghetti/"
-  if (typeof page !== 'string' || !/^\/[A-Za-z0-9_\-\/.]*$/.test(page) || page.includes('..') || page.includes('//')) throw new Error('Unknown product page');
+  if (typeof page !== 'string' || !/^\/[A-Za-z0-9_\-\/.]*$/.test(page) || page.includes('..') || page.includes('//')) throw new Error(`Unknown product page: ${String(page).slice(0, 80)}`);
   const url = SITE + page;
   const res = await fetch(url, { headers: { 'Cache-Control': 'no-cache' } });
-  if (!res.ok) throw new Error('Product page not found');
+  if (!res.ok) throw new Error(`Product page not found: ${url} gave ${res.status}`);
   const html = await res.text();
   const m = html.match(/<script[^>]*id=["']aot-product["'][^>]*>([\s\S]*?)<\/script>/i);
-  if (!m) throw new Error('No product block on that page');
+  if (!m) throw new Error(`No product block on ${url}`);
   const p = JSON.parse(m[1]);
   p.pageUrl = url;
   return p;
@@ -69,9 +69,11 @@ async function ensureStripeProduct(p) {
 }
 
 const MAX_LINES = 20; // different products in one order
+const VERSION = 'basket-4'; // open this function's address in a browser to see which version is live
 
 exports.handler = async (event) => {
   if (event.httpMethod === 'OPTIONS') return { statusCode: 204, headers: cors(event) };
+  if (event.httpMethod === 'GET') return reply(event, 200, { ok: true, version: VERSION, stripeKey: !!process.env.STRIPE_SECRET_KEY });
   if (event.httpMethod !== 'POST') return reply(event, 405, { error: 'Method not allowed' });
 
   try {
@@ -140,6 +142,7 @@ exports.handler = async (event) => {
     const session = await stripe.checkout.sessions.create({
       mode: 'payment',
       ui_mode: 'elements', // the checkout page builds the form from Stripe's secure fields
+      adaptive_pricing: { enabled: true }, // overseas customers can pay in their own currency; you're still paid in AUD
       line_items: lines.map(l => ({ quantity: l.w.qty, price_data: { currency, unit_amount: l.unit, product: l.prod.id } })),
       shipping_address_collection: { allowed_countries: countries },
       shipping_options: [{
@@ -161,7 +164,7 @@ exports.handler = async (event) => {
     return reply(event, 200, { clientSecret: session.client_secret });
   } catch (err) {
     console.error(err);
-    if (/Unknown product page|Product page not found|No product block/.test(err.message)) return reply(event, 400, { error: 'Something in your basket can’t be found any more. Remove it and try again.' });
+    if (/Unknown product page|Product page not found|No product block/.test(err.message)) return reply(event, 400, { error: `Something in your basket can’t be found any more. Remove it and try again. [${err.message}]` });
     if (err instanceof SyntaxError) return reply(event, 500, { error: 'A product’s settings have a typo.' });
     return reply(event, 500, { error: 'Checkout failed' });
   }
