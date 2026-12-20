@@ -1,8 +1,9 @@
 // netlify/functions/create-checkout.js
-// Builds a Stripe checkout for ANY product page. It reads the product block
+// Builds ONE Stripe checkout for everything in the basket, from any number of product pages. It reads the product block
 // (<script type="application/json" id="aot-product">) from the LIVE page on agencyofthings.net,
 // so the page's HTML is the only place a product's name, price and shipping are set.
 // Nothing in here needs changing when you add a product.
+// Shipping: each product's own shipping for the chosen zone, added up.
 //
 // Needs the env var STRIPE_SECRET_KEY in Netlify (already set).
 
@@ -67,65 +68,101 @@ async function ensureStripeProduct(p) {
   return prod;
 }
 
+const MAX_LINES = 20; // different products in one order
+
 exports.handler = async (event) => {
   if (event.httpMethod === 'OPTIONS') return { statusCode: 204, headers: cors(event) };
   if (event.httpMethod !== 'POST') return reply(event, 405, { error: 'Method not allowed' });
 
   try {
-    const { page, product, quantity, zone } = JSON.parse(event.body || '{}');
-    const p = await loadProduct(page);
-    if (product && product !== p.id) return reply(event, 400, { error: 'This product has changed. Go back and try again.' });
+    const req = JSON.parse(event.body || '{}');
+    // basket: { zone, items: [{ page, product, quantity }] }. The old single-product format still works.
+    const raw = Array.isArray(req.items) ? req.items : [{ page: req.page, product: req.product, quantity: req.quantity }];
+    const zone = req.zone;
+    if (!raw.length || raw.length > MAX_LINES) return reply(event, 400, { error: 'Your basket looks empty. Go back and try again.' });
 
-    const z = (p.zones || []).find(x => x.id === zone);
-    const qty = Math.floor(Number(quantity));
-    const maxQty = Number(p.maxPerOrder) || 10;
-    const unit = Math.round(Number(p.unitPrice) * 100);
-    // shipping: first item at the zone price, each extra item adds extraPerItem
-    const ship = z ? Math.round((Number(z.shipping) + Math.max(0, qty - 1) * (Number(z.extraPerItem) || 0)) * 100) : NaN;
-    const countries = z && (z.countries || ZONE_COUNTRIES[z.id]);
-    if (!z || !countries || !(qty >= 1 && qty <= maxQty) || !(unit > 0) || !(ship >= 0)) {
-      return reply(event, 400, { error: 'Something in this order isn’t right. Go back and try again.' });
+    // same page twice: add the quantities together
+    const byPage = new Map();
+    for (const it of raw) {
+      const q = Math.floor(Number(it && it.quantity));
+      if (!(q >= 1)) return reply(event, 400, { error: 'Something in your basket isn’t right. Go back and try again.' });
+      const key = String(it.page || '');
+      const prev = byPage.get(key);
+      byPage.set(key, { page: it.page, product: it.product, qty: (prev ? prev.qty : 0) + q });
+    }
+    const wanted = [...byPage.values()];
+    const products = await Promise.all(wanted.map(w => loadProduct(w.page)));
+
+    const lines = [];
+    let ship = 0, countries = null, currency = null, label = '', lo = Infinity, hi = 0;
+    for (let i = 0; i < wanted.length; i++) {
+      const w = wanted[i], p = products[i];
+      if (w.product && w.product !== p.id) return reply(event, 400, { error: `${p.name} has changed. Go back to the basket and try again.` });
+      const z = (p.zones || []).find(x => x.id === zone);
+      const maxQty = Number(p.maxPerOrder) || 10;
+      const unit = Math.round(Number(p.unitPrice) * 100);
+      const c = z && (z.countries || ZONE_COUNTRIES[z.id]);
+      if (!z || !c) return reply(event, 400, { error: `${p.name} can’t ship there. Pick another country in the basket.` });
+      if (!(w.qty <= maxQty)) return reply(event, 400, { error: `You can get up to ${maxQty} of ${p.name} in one order.` });
+      if (!(unit > 0)) return reply(event, 500, { error: `${p.name} has no price set.` });
+      const cur = (p.currency || 'AUD').toLowerCase();
+      if (currency && cur !== currency) return reply(event, 400, { error: 'These Things can’t be bought together. Check them out one at a time.' });
+      currency = cur;
+      // this product's shipping: first one at the zone price, each extra adds extraPerItem
+      const s = Math.round((Number(z.shipping) + Math.max(0, w.qty - 1) * (Number(z.extraPerItem) || 0)) * 100);
+      if (!(s >= 0)) return reply(event, 500, { error: `${p.name} has a shipping typo.` });
+      ship += s;
+      countries = countries ? countries.filter(x => c.includes(x)) : [...c]; // countries every product can go to
+      label = label || z.label;
+      const d = String(z.days || '').match(/\d+/g);
+      if (d) { lo = Math.min(lo, +d[0]); hi = Math.max(hi, +(d[1] || d[0])); }
+      lines.push({ p, w, unit });
+    }
+    if (!countries.length) return reply(event, 400, { error: 'These Things can’t ship to the same place. Check them out one at a time.' });
+
+    // Stripe products and stock, one product at a time
+    for (const l of lines) {
+      l.prod = await ensureStripeProduct(l.p);
+      const stock = l.prod.metadata && l.prod.metadata.stock_count !== undefined ? parseInt(l.prod.metadata.stock_count, 10) : null;
+      if (stock !== null && !isNaN(stock) && l.w.qty > stock) {
+        return reply(event, 409, { error: stock <= 0 ? `Sorry, ${l.p.name} just sold out. Remove it from the basket to carry on.` : `Only ${stock} of ${l.p.name} left. Lower the number in the basket.` });
+      }
     }
 
-    const prod = await ensureStripeProduct(p);
-    const stock = prod.metadata && prod.metadata.stock_count !== undefined ? parseInt(prod.metadata.stock_count, 10) : null;
-    if (stock !== null && !isNaN(stock) && qty > stock) {
-      return reply(event, 409, { error: stock <= 0 ? 'Sorry, this one just sold out.' : `Only ${stock} left. Go back and pick fewer.` });
-    }
-
-    const currency = (p.currency || 'AUD').toLowerCase();
-    const days = String(z.days || '').match(/\d+/g);
-    const tags = { aot_id: p.id, zone: z.id, quantity: String(qty), page };
+    const summary = lines.map(l => `${l.w.qty} × ${l.p.name}`).join(', ');
+    const clip = (v, n) => (v.length > n ? v.slice(0, n - 1) + '…' : v);
+    const tags = {
+      zone,
+      items: clip(lines.map(l => `${l.p.id}:${l.w.qty}`).join(','), 500),
+      pages: clip(lines.map(l => l.w.page).join(','), 500),
+    };
 
     const session = await stripe.checkout.sessions.create({
       mode: 'payment',
       ui_mode: 'elements', // the checkout page builds the form from Stripe's secure fields
-      line_items: [{
-        quantity: qty,
-        price_data: { currency, unit_amount: unit, product: prod.id },
-      }],
+      line_items: lines.map(l => ({ quantity: l.w.qty, price_data: { currency, unit_amount: l.unit, product: l.prod.id } })),
       shipping_address_collection: { allowed_countries: countries },
       shipping_options: [{
         shipping_rate_data: {
           type: 'fixed_amount',
-          display_name: ship === 0 ? `Free shipping to ${z.label}` : `Shipping to ${z.label}`,
+          display_name: ship === 0 ? `Free shipping to ${label}` : `Shipping to ${label}`,
           fixed_amount: { amount: ship, currency },
-          ...(days && days.length ? { delivery_estimate: {
-            minimum: { unit: 'business_day', value: +days[0] },
-            maximum: { unit: 'business_day', value: +(days[1] || days[0]) },
+          ...(hi ? { delivery_estimate: {
+            minimum: { unit: 'business_day', value: lo },
+            maximum: { unit: 'business_day', value: hi },
           } } : {}),
         },
       }],
       metadata: tags,
-      payment_intent_data: { metadata: tags, description: `${qty} × ${p.name} → ${z.label}` },
+      payment_intent_data: { metadata: tags, description: clip(`${summary} → ${label}`, 1000) },
       return_url: `${SITE}/checkout.html?paid=1`, // only used when a bank needs to confirm a payment
     });
 
     return reply(event, 200, { clientSecret: session.client_secret });
   } catch (err) {
     console.error(err);
-    if (/Unknown product page|Product page not found|No product block/.test(err.message)) return reply(event, 400, { error: 'This product can’t be found. Go back and try again.' });
-    if (err instanceof SyntaxError) return reply(event, 500, { error: 'This product’s settings have a typo.' });
+    if (/Unknown product page|Product page not found|No product block/.test(err.message)) return reply(event, 400, { error: 'Something in your basket can’t be found any more. Remove it and try again.' });
+    if (err instanceof SyntaxError) return reply(event, 500, { error: 'A product’s settings have a typo.' });
     return reply(event, 500, { error: 'Checkout failed' });
   }
 };
